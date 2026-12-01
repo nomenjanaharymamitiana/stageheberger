@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef, useCallback } from "react";
 import logoGed from "../assets/WhatsApp Image 2026-09-21 at 11.01.52.jpeg";
 import "../styles/theme.css";
 import Parametres from "./Parametres";
@@ -6,11 +6,13 @@ import translations from "../locales/translations.json";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 
-// Endpoints FastAPI
-const API_BASE = (import.meta.env.VITE_API_URL || "http://127.0.0.1:8000").replace(/\/$/, "");
+// Normalisation de l'URL de base (ex: "http://127.0.0.1:8000" ou "/proxy")
+const RAW_API_BASE = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
+const API_BASE = RAW_API_BASE.replace(/\/+$/, "");
 const API_DOCUMENTS = `${API_BASE}/api/v1/documents`;
 const API_JOURNAL = `${API_BASE}/api/v1/journal`;
-const API_USERS = `${API_BASE}/api/v1/users`;
+const API_USERS_PRIMARY = `${API_BASE}/api/v1/users`;
+const API_USERS_FALLBACK = `${API_BASE}/api/v1/utilisateurs`;
 const API_PASSWORD_REQUESTS = `${API_BASE}/api/v1/demandes-mdp`;
 const API_ASSISTANT = `${API_BASE}/api/v1/assistant`;
 
@@ -30,7 +32,7 @@ export default function DashboardRSI({ user: initialUser, onLogout }) {
 
   // Navigation RSI : "tableau", "documents", "utilisateurs", "demandes_mdp", "corbeille", "journal", "parametres"
   const [activeTab, setActiveTab] = useState("tableau");
-  
+
   // Sidebar et Sous-onglets Paramètres
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [activeSettingsSubTab, setActiveSettingsSubTab] = useState("compte");
@@ -50,6 +52,7 @@ export default function DashboardRSI({ user: initialUser, onLogout }) {
   // State Demandes de Réinitialisation de Mot de Passe
   const [passwordRequests, setPasswordRequests] = useState([]);
   const [requestsLoading, setRequestsLoading] = useState(false);
+  const passwordReqInFlightRef = useRef(false);
 
   // Données Documents, Corbeille & Graphique
   const [documents, setDocuments] = useState([]);
@@ -57,6 +60,7 @@ export default function DashboardRSI({ user: initialUser, onLogout }) {
   const [trashDocuments, setTrashDocuments] = useState([]);
   const [selectedCategory, setSelectedCategory] = useState(null);
   const [loading, setLoading] = useState(true);
+  const docsRoot404Ref = useRef(false);
 
   // Données Utilisateurs (DAG / RH)
   const [usersList, setUsersList] = useState([]);
@@ -65,6 +69,7 @@ export default function DashboardRSI({ user: initialUser, onLogout }) {
   const [userSearchText, setUserSearchText] = useState("");
   const [showUserModal, setShowUserModal] = useState(false);
   const [editingUser, setEditingUser] = useState(null);
+  const [usersEndpoint, setUsersEndpoint] = useState(API_USERS_PRIMARY);
   const [userFormData, setUserFormData] = useState({
     im: "",
     nom: "",
@@ -113,31 +118,37 @@ export default function DashboardRSI({ user: initialUser, onLogout }) {
     setUser((prev) => ({ ...prev, ...updatedData }));
   };
 
-  const getAuthHeaders = () => {
-    const token = localStorage.getItem("token") || user?.im || "";
-    return {
-      "Authorization": `Bearer ${token}`,
-      "X-User-IM": token,
+  const getAuthHeaders = useCallback(() => {
+    const token = localStorage.getItem("token") || "";
+    const userIm = user?.im || localStorage.getItem("user_im") || "";
+    const headers = {
       "Content-Type": "application/json"
     };
-  };
+    if (token) {
+      headers["Authorization"] = `Bearer ${token}`;
+    }
+    if (userIm) {
+      headers["X-User-IM"] = userIm;
+    }
+    return headers;
+  }, [user?.im]);
 
   // Synchronisation des notifications (Mots de passe uniquement)
-  const updateCombinedNotifications = (passRequestsList = []) => {
+  const updateCombinedNotifications = useCallback((passRequestsList = []) => {
     const passNotifs = passRequestsList
       .filter((r) => r.statut === "en_attente" || r.status === "en_attente")
       .map((req) => ({
         id: `pwd-${req.id_dmd || req.id || req.im_user}`,
         type: "PASSWORD_REQ",
         title: "Demande de mot de passe",
-        message: `L'agent ${req.im_user} (${req.nom || ''} ${req.prenom || ''}) demande une réinitialisation.`,
+        message: `L'agent ${req.im_user} (${req.nom || ""} ${req.prenom || ""}) demande une réinitialisation.`,
         date: req.date_demande || "Récemment",
         read: false,
         targetTab: "demandes_mdp"
       }));
 
     setNotifications(passNotifs);
-  };
+  }, []);
 
   // ---------------- API ASSISTANT IA ----------------
   const handleSendAiMessage = async (e) => {
@@ -158,10 +169,7 @@ export default function DashboardRSI({ user: initialUser, onLogout }) {
     try {
       const response = await fetch(`${API_ASSISTANT}/chat`, {
         method: "POST",
-        headers: {
-          ...getAuthHeaders(),
-          "Content-Type": "application/json",
-        },
+        headers: getAuthHeaders(),
         body: JSON.stringify({
           question: userQuery,
         }),
@@ -209,10 +217,14 @@ export default function DashboardRSI({ user: initialUser, onLogout }) {
   };
 
   // ---------------- API DEMANDES MOT DE PASSE ----------------
-  const fetchPasswordRequests = async () => {
+  const fetchPasswordRequests = useCallback(async () => {
+    if (passwordReqInFlightRef.current) return;
+    passwordReqInFlightRef.current = true;
     setRequestsLoading(true);
     try {
-      const response = await fetch(`${API_PASSWORD_REQUESTS}/pending`, { headers: getAuthHeaders() });
+      const response = await fetch(`${API_PASSWORD_REQUESTS}/pending`, {
+        headers: getAuthHeaders()
+      });
       if (response.ok) {
         const data = await response.json();
         const list = Array.isArray(data) ? data : [];
@@ -220,11 +232,12 @@ export default function DashboardRSI({ user: initialUser, onLogout }) {
         updateCombinedNotifications(list);
       }
     } catch (error) {
-      console.error("Erreur récuperation des demandes de mot de passe :", error);
+      console.error("Erreur récupération des demandes de mot de passe :", error);
     } finally {
       setRequestsLoading(false);
+      passwordReqInFlightRef.current = false;
     }
-  };
+  }, [getAuthHeaders, updateCombinedNotifications]);
 
   const handleApproveRequest = async (requestId) => {
     if (!window.confirm("Approuver cette demande et réinitialiser le mot de passe de l'agent ?")) return;
@@ -263,9 +276,19 @@ export default function DashboardRSI({ user: initialUser, onLogout }) {
   };
 
   // ---------------- API DOCUMENTS & CORBEILLE ----------------
-  const fetchAllDocuments = async () => {
+  const fetchDocumentsListWithFallback = useCallback(async (url) => {
+    let response = await fetch(url, { headers: getAuthHeaders() });
+    if (response.status === 404 && url.endsWith("/documents/")) {
+      docsRoot404Ref.current = true;
+      response = await fetch(`${API_DOCUMENTS}/search`, { headers: getAuthHeaders() });
+    }
+    return response;
+  }, [getAuthHeaders]);
+
+  const fetchAllDocuments = useCallback(async () => {
     try {
-      const response = await fetch(`${API_DOCUMENTS}/`, { headers: getAuthHeaders() });
+      const targetUrl = docsRoot404Ref.current ? `${API_DOCUMENTS}/search` : `${API_DOCUMENTS}/`;
+      const response = await fetchDocumentsListWithFallback(targetUrl);
       if (response.ok) {
         const data = await response.json();
         const list = Array.isArray(data) ? data : data.documents || [];
@@ -274,17 +297,17 @@ export default function DashboardRSI({ user: initialUser, onLogout }) {
     } catch (error) {
       console.error("Erreur récupération globale :", error);
     }
-  };
+  }, [fetchDocumentsListWithFallback]);
 
-  const fetchDocuments = async (category = selectedCategory) => {
+  const fetchDocuments = useCallback(async (category = selectedCategory) => {
     setLoading(true);
     try {
-      let url = `${API_DOCUMENTS}/`;
+      let url = docsRoot404Ref.current ? `${API_DOCUMENTS}/search` : `${API_DOCUMENTS}/`;
       if (category) {
         url = `${API_DOCUMENTS}/search?cat=${encodeURIComponent(category)}`;
       }
 
-      const response = await fetch(url, { headers: getAuthHeaders() });
+      const response = await fetchDocumentsListWithFallback(url);
       if (response.ok) {
         const data = await response.json();
         const list = Array.isArray(data) ? data : data.documents || [];
@@ -295,9 +318,9 @@ export default function DashboardRSI({ user: initialUser, onLogout }) {
     } finally {
       setLoading(false);
     }
-  };
+  }, [selectedCategory, fetchDocumentsListWithFallback]);
 
-  const fetchTrashDocuments = async () => {
+  const fetchTrashDocuments = useCallback(async () => {
     setLoading(true);
     try {
       const response = await fetch(`${API_DOCUMENTS}/trash`, { headers: getAuthHeaders() });
@@ -311,7 +334,7 @@ export default function DashboardRSI({ user: initialUser, onLogout }) {
     } finally {
       setLoading(false);
     }
-  };
+  }, [getAuthHeaders]);
 
   const handleRestoreDoc = async (num_ref) => {
     try {
@@ -398,14 +421,22 @@ export default function DashboardRSI({ user: initialUser, onLogout }) {
   };
 
   // ---------------- API GESTION DES UTILISATEURS (DAG / RH) ----------------
-  const fetchUsers = async (roleFilter = selectedRoleFilter) => {
+  const fetchUsers = useCallback(async (roleFilter = selectedRoleFilter) => {
     setUsersLoading(true);
     try {
-      let url = `${API_USERS}/`;
-      if (roleFilter) {
-        url += `?role=${encodeURIComponent(roleFilter)}`;
+      const query = roleFilter ? `?role=${encodeURIComponent(roleFilter)}` : "";
+      let activeBase = usersEndpoint;
+      let response = await fetch(`${activeBase}/${query}`, { headers: getAuthHeaders() });
+
+      if (response.status === 404 && activeBase !== API_USERS_FALLBACK) {
+        const fallbackResp = await fetch(`${API_USERS_FALLBACK}/${query}`, { headers: getAuthHeaders() });
+        if (fallbackResp.ok) {
+          activeBase = API_USERS_FALLBACK;
+          setUsersEndpoint(API_USERS_FALLBACK);
+          response = fallbackResp;
+        }
       }
-      const response = await fetch(url, { headers: getAuthHeaders() });
+
       if (response.ok) {
         const data = await response.json();
         setUsersList(Array.isArray(data) ? data : []);
@@ -415,7 +446,7 @@ export default function DashboardRSI({ user: initialUser, onLogout }) {
     } finally {
       setUsersLoading(false);
     }
-  };
+  }, [selectedRoleFilter, usersEndpoint, getAuthHeaders]);
 
   const handleSaveUser = async (e) => {
     e.preventDefault();
@@ -426,7 +457,7 @@ export default function DashboardRSI({ user: initialUser, onLogout }) {
           prenom: userFormData.prenom,
           role: userFormData.role
         };
-        const response = await fetch(`${API_USERS}/${encodeURIComponent(editingUser.im)}`, {
+        const response = await fetch(`${usersEndpoint}/${encodeURIComponent(editingUser.im)}`, {
           method: "PUT",
           headers: getAuthHeaders(),
           body: JSON.stringify(updatePayload)
@@ -437,11 +468,11 @@ export default function DashboardRSI({ user: initialUser, onLogout }) {
           setShowUserModal(false);
           fetchUsers();
         } else {
-          const errData = await response.json();
+          const errData = await response.json().catch(() => ({}));
           alert(`Erreur : ${errData.detail || "Échec de la mise à jour."}`);
         }
       } else {
-        const response = await fetch(`${API_USERS}/`, {
+        const response = await fetch(`${usersEndpoint}/`, {
           method: "POST",
           headers: getAuthHeaders(),
           body: JSON.stringify(userFormData)
@@ -452,7 +483,7 @@ export default function DashboardRSI({ user: initialUser, onLogout }) {
           setShowUserModal(false);
           fetchUsers();
         } else {
-          const errData = await response.json();
+          const errData = await response.json().catch(() => ({}));
           alert(`Erreur : ${errData.detail || "Échec de la création."}`);
         }
       }
@@ -464,7 +495,7 @@ export default function DashboardRSI({ user: initialUser, onLogout }) {
   const handleDeleteUser = async (im) => {
     if (!window.confirm(`Voulez-vous vraiment supprimer l'utilisateur matricule ${im} ?`)) return;
     try {
-      const response = await fetch(`${API_USERS}/${encodeURIComponent(im)}`, {
+      const response = await fetch(`${usersEndpoint}/${encodeURIComponent(im)}`, {
         method: "DELETE",
         headers: getAuthHeaders()
       });
@@ -472,7 +503,7 @@ export default function DashboardRSI({ user: initialUser, onLogout }) {
         alert(`Utilisateur ${im} supprimé.`);
         fetchUsers();
       } else {
-        const errData = await response.json();
+        const errData = await response.json().catch(() => ({}));
         alert(`Erreur : ${errData.detail || "Impossible de supprimer l'utilisateur."}`);
       }
     } catch (error) {
@@ -504,7 +535,7 @@ export default function DashboardRSI({ user: initialUser, onLogout }) {
   };
 
   // ---------------- API JOURNAL & EXPORTATION ----------------
-  const fetchJournal = async () => {
+  const fetchJournal = useCallback(async () => {
     setJournalLoading(true);
     try {
       const queryParams = new URLSearchParams();
@@ -525,7 +556,7 @@ export default function DashboardRSI({ user: initialUser, onLogout }) {
     } finally {
       setJournalLoading(false);
     }
-  };
+  }, [journalFilters, getAuthHeaders]);
 
   const handleResetJournalFilters = () => {
     setJournalFilters({ date_action: "", im_user: "", num_ref_doc: "" });
@@ -562,15 +593,15 @@ export default function DashboardRSI({ user: initialUser, onLogout }) {
   const getActionBadgeStyle = (descText = "") => {
     const text = descText.toLowerCase();
     if (text.includes("ajout") || text.includes("création") || text.includes("validation") || text.includes("restaur") || text.includes("succès")) {
-      return { bg: "rgba(16, 185, 129, 0.15)", color: "#10b981", border: "#10b981" }; // Vert (Succès / Ajout)
+      return { bg: "rgba(16, 185, 129, 0.15)", color: "#10b981", border: "#10b981" };
     }
     if (text.includes("supprim") || text.includes("rejet") || text.includes("corbeille") || text.includes("erreur")) {
-      return { bg: "rgba(239, 68, 68, 0.15)", color: "#ef4444", border: "#ef4444" }; // Rouge (Suppression / Rejet)
+      return { bg: "rgba(239, 68, 68, 0.15)", color: "#ef4444", border: "#ef4444" };
     }
     if (text.includes("modif") || text.includes("mise à jour") || text.includes("édit")) {
-      return { bg: "rgba(59, 130, 246, 0.15)", color: "#3b82f6", border: "#3b82f6" }; // Bleu (Modification)
+      return { bg: "rgba(59, 130, 246, 0.15)", color: "#3b82f6", border: "#3b82f6" };
     }
-    return { bg: "rgba(245, 158, 11, 0.15)", color: "#f59e0b", border: "#f59e0b" }; // Orange (Autres)
+    return { bg: "rgba(245, 158, 11, 0.15)", color: "#f59e0b", border: "#f59e0b" };
   };
 
   useEffect(() => {
@@ -579,11 +610,13 @@ export default function DashboardRSI({ user: initialUser, onLogout }) {
     fetchPasswordRequests();
 
     const passwordRequestInterval = setInterval(() => {
-      fetchPasswordRequests();
-    }, 10000);
+      if (document.visibilityState === "visible") {
+        fetchPasswordRequests();
+      }
+    }, 60000);
 
     return () => clearInterval(passwordRequestInterval);
-  }, []);
+  }, [fetchAllDocuments, fetchDocuments, fetchPasswordRequests]);
 
   useEffect(() => {
     if (activeTab === "journal") {
@@ -595,7 +628,7 @@ export default function DashboardRSI({ user: initialUser, onLogout }) {
     } else if (activeTab === "demandes_mdp") {
       fetchPasswordRequests();
     }
-  }, [activeTab]);
+  }, [activeTab, fetchJournal, fetchTrashDocuments, fetchUsers, fetchPasswordRequests]);
 
   useEffect(() => {
     return () => {
@@ -719,7 +752,7 @@ export default function DashboardRSI({ user: initialUser, onLogout }) {
 
   return (
     <div className="layout-container" style={{ backgroundColor: theme.bg, color: theme.textPrimary, fontFamily: "'Inter', 'Segoe UI', system-ui, sans-serif", display: "flex", minHeight: "100vh", transition: "background-color 0.3s, color 0.3s", position: "relative", overflowX: "hidden" }}>
-      
+
       {/* SIDEBAR */}
       <aside className="sidebar" style={{ backgroundColor: theme.sidebarBg, borderRight: `1px solid ${theme.border}`, width: "260px", display: "flex", flexDirection: "column", justifyContent: "space-between", transition: "all 0.3s" }}>
         <div>
@@ -948,11 +981,11 @@ export default function DashboardRSI({ user: initialUser, onLogout }) {
 
       {/* CONTENU PRINCIPAL */}
       <div style={{ flex: 1, display: "flex", flexDirection: "column" }}>
-        
+
         {/* TOPBAR EN HAUT AVEC LE BOUTON ASSISTANT IA */}
         <header style={{ backgroundColor: theme.sidebarBg, padding: "14px 28px", borderBottom: `1px solid ${theme.border}`, display: "flex", justifyContent: "flex-end", alignItems: "center", transition: "all 0.3s" }}>
           <div style={{ display: "flex", alignItems: "center", gap: "16px" }}>
-            
+
             {/* BOUTON NOTIFICATION */}
             <div style={{ position: "relative" }}>
               <button
@@ -1141,7 +1174,7 @@ export default function DashboardRSI({ user: initialUser, onLogout }) {
 
         {/* BODY */}
         <main style={{ padding: "28px", flex: 1, overflowY: "auto" }}>
-          
+
           {/* TAB 1 : TABLEAU DE BORD RSI */}
           {activeTab === "tableau" && (
             <>
@@ -1155,7 +1188,7 @@ export default function DashboardRSI({ user: initialUser, onLogout }) {
                   </p>
                 </div>
                 <div style={{ backgroundColor: theme.cardBg, padding: "8px 14px", borderRadius: "8px", border: `1px solid ${theme.border}`, fontSize: "13px", color: theme.textSecondary, display: "flex", alignItems: "center", gap: "8px" }}>
-                  <i className="bi bi-calendar3"></i> 
+                  <i className="bi bi-calendar3"></i>
                   {new Date().toLocaleDateString("fr-FR", { weekday: "long", day: "numeric", month: "long", year: "numeric" })}
                 </div>
               </div>
@@ -1235,7 +1268,7 @@ export default function DashboardRSI({ user: initialUser, onLogout }) {
               {/* TABLEAU DES DOCUMENTS */}
               <div style={{ backgroundColor: theme.cardBg, borderRadius: "12px", border: `1px solid ${theme.border}`, padding: "20px", boxShadow: "0 2px 5px rgba(0,0,0,0.03)" }}>
                 <h3 style={{ fontSize: "16px", fontWeight: "700", marginBottom: "16px", color: theme.textPrimary }}>Liste Globale des Documents</h3>
-                
+
                 {loading ? (
                   <p style={{ textAlign: "center", padding: "20px", color: theme.textSecondary }}>Chargement des documents...</p>
                 ) : documents.length === 0 ? (
@@ -1481,7 +1514,7 @@ export default function DashboardRSI({ user: initialUser, onLogout }) {
                     {passwordRequests.map((req) => {
                       const reqId = req.id_dmd || req.id || req.im_user;
                       const status = req.statut || req.status || "en_attente";
-                      
+
                       return (
                         <tr key={reqId} style={{ borderBottom: `1px solid ${theme.border}` }}>
                           <td style={{ padding: "12px", fontWeight: "700" }}>{req.im_user}</td>
@@ -1591,7 +1624,7 @@ export default function DashboardRSI({ user: initialUser, onLogout }) {
           {activeTab === "journal" && (
             <div style={{ display: "flex", flexDirection: "column", gap: "20px" }}>
               <div style={{ backgroundColor: theme.cardBg, borderRadius: "12px", border: `1px solid ${theme.border}`, padding: "20px" }}>
-                
+
                 {/* EN-TÊTE DU JOURNAL + BOUTON D'EXPORTATION */}
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "16px", flexWrap: "wrap", gap: "12px" }}>
                   <h3 style={{ fontSize: "18px", fontWeight: "700", color: theme.textPrimary, margin: 0, display: "flex", alignItems: "center", gap: "10px" }}>
@@ -1688,15 +1721,13 @@ export default function DashboardRSI({ user: initialUser, onLogout }) {
                     </thead>
                     <tbody>
                       {journals.map((log) => {
-                        // Récupération dynamique du code couleur selon le contenu du log
                         const badge = getActionBadgeStyle(log.desc);
 
                         return (
                           <tr key={log.id_jour} style={{ borderBottom: `1px solid ${theme.border}` }}>
                             <td style={{ padding: "12px", fontFamily: "monospace", color: theme.textSecondary }}>{log.id_jour}</td>
                             <td style={{ padding: "12px" }}>{log.date_action}</td>
-                            
-                            {/* DESCRIPTION AVEC BADGE COULEUR SELON L'ACTION */}
+
                             <td style={{ padding: "12px" }}>
                               <span style={{
                                 padding: "4px 10px",
@@ -1760,7 +1791,6 @@ export default function DashboardRSI({ user: initialUser, onLogout }) {
           flexDirection: "column",
           transition: "transform 0.3s ease-in-out"
         }}>
-          {/* EN-TÊTE DU PANNEAU IA */}
           <div style={{ padding: "16px 20px", borderBottom: `1px solid ${theme.border}`, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
             <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
               <i className="bi bi-robot" style={{ fontSize: "20px", color: "#3b82f6" }}></i>
@@ -1777,7 +1807,6 @@ export default function DashboardRSI({ user: initialUser, onLogout }) {
             </button>
           </div>
 
-          {/* CORPS DES MESSAGES AVEC RENDU MARKDOWN */}
           <div style={{ flex: 1, overflowY: "auto", padding: "16px", display: "flex", flexDirection: "column", gap: "12px" }}>
             {aiMessages.map((msg, idx) => (
               <div
@@ -1821,7 +1850,6 @@ export default function DashboardRSI({ user: initialUser, onLogout }) {
             )}
           </div>
 
-          {/* SAISIE DU MESSAGE */}
           <form onSubmit={handleSendAiMessage} style={{ padding: "14px 16px", borderTop: `1px solid ${theme.border}`, display: "flex", gap: "8px" }}>
             <input
               type="text"
@@ -1969,7 +1997,6 @@ export default function DashboardRSI({ user: initialUser, onLogout }) {
                 <span style={{ fontSize: "12px", color: theme.textSecondary }}>Réf: {previewDoc.num_ref}</span>
               </div>
               <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
-                {/* Composant Analyse PDF IA intégré dynamiquement */}
                 <AnalysePdfIA numRef={previewDoc.num_ref} authHeaders={getAuthHeaders()} />
                 <button onClick={handleClosePreview} style={{ background: "none", border: "none", fontSize: "20px", cursor: "pointer", color: theme.textSecondary }}>
                   <i className="bi bi-x-lg"></i>
