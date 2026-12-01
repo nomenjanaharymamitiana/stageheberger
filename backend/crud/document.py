@@ -1,13 +1,15 @@
+import hashlib
 import uuid
 from datetime import date, datetime, timedelta
-from typing import Optional, List
+from typing import List, Optional
 
+from fastapi import HTTPException, UploadFile, status
+from sqlalchemy import func
 from sqlalchemy.orm import Session
-from fastapi import UploadFile, HTTPException, status
 
 import models
 import schemas
-import hashlib
+
 
 def create_log(
     db: Session,
@@ -43,6 +45,7 @@ def get_document_by_ref(db: Session, num_ref: str):
         .first()
     )
 
+
 def get_document_by_hash(db: Session, file_hash: str):
     """
     Recherche un document ayant exactement la même empreinte SHA-256.
@@ -52,6 +55,8 @@ def get_document_by_hash(db: Session, file_hash: str):
         .filter(models.Document.file_hash == file_hash)
         .first()
     )
+
+
 # AJOUT DOCUMENT AVEC DÉTECTION DES DOUBLONS
 
 def create_document(
@@ -91,6 +96,7 @@ def create_document(
                 "title": db_doc.title
             }
         )
+
     # 3. Vérifier l'extension du fichier
 
     original_filename = file.filename or "document"
@@ -126,7 +132,7 @@ def create_document(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Le fichier ne doit pas dépasser 50 Mo."
         )
-    
+
     # 6. Vérifier la signature PDF
 
     if not file_content.startswith(b"%PDF-"):
@@ -134,9 +140,9 @@ def create_document(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Le fichier envoyé n'est pas un PDF valide."
         )
- 
+
     # 7. Calculer l'empreinte SHA-256
- 
+
     file_hash = hashlib.sha256(file_content).hexdigest()
 
     # 8. Rechercher un fichier identique
@@ -156,6 +162,7 @@ def create_document(
                 "title": existing_document.title
             }
         )
+
     # 9. Créer le document
 
     new_doc = models.Document(
@@ -198,6 +205,7 @@ def create_document(
         db.rollback()
         raise
 
+
 # =========================================================
 # CORBEILLE D'UN UTILISATEUR
 # =========================================================
@@ -218,6 +226,7 @@ def get_trash_documents_by_user(
         )
         .all()
     )
+
 
 # =========================================================
 # JOURNAL
@@ -552,26 +561,31 @@ def get_user_history_documents(
     limit: int = 50
 ) -> List[models.Document]:
     """
-    Récupère les documents uniques consultés ou manipulés 
-    par l'utilisateur à partir du journal d'actions.
+    Récupère les documents uniques consultés ou manipulés
+    par l'utilisateur à partir du journal d'actions,
+    triés du plus récemment consulté au plus ancien.
     """
-    subquery = (
-        db.query(models.Journal.num_ref_doc)
+    historique_subq = (
+        db.query(
+            models.Journal.num_ref_doc.label("num_ref_doc"),
+            func.max(models.Journal.date_action).label("last_action"),
+        )
         .filter(
             models.Journal.im_user == im_user,
-            models.Journal.num_ref_doc.is_not(None)
+            models.Journal.num_ref_doc.is_not(None),
         )
-        .order_by(models.Journal.date_action.desc())
-        .distinct()
+        .group_by(models.Journal.num_ref_doc)
         .subquery()
     )
 
     return (
         db.query(models.Document)
-        .filter(
-            models.Document.num_ref.in_(subquery),
-            models.Document.date_suppression.is_(None)
+        .join(
+            historique_subq,
+            models.Document.num_ref == historique_subq.c.num_ref_doc,
         )
+        .filter(models.Document.date_suppression.is_(None))
+        .order_by(historique_subq.c.last_action.desc())
         .offset(skip)
         .limit(limit)
         .all()
