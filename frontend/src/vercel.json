@@ -1,8 +1,0 @@
-{
-  "rewrites": [
-    {
-      "source": "/proxy/:path*",
-      "destination": "http://45.38.60.96/:path*"
-    }
-  ]
-}
